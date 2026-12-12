@@ -1,0 +1,21 @@
+test_counts_not_path_multiplicity (test_audit.TestAudit.test_counts_not_path_multiplicity) ... ok
+test_empty_and_prefix (test_audit.TestAudit.test_empty_and_prefix) ... ok
+test_fixpoint_and_limits (test_audit.TestAudit.test_fixpoint_and_limits) ... fixpoint {'iteration': 1, 'derived_facts': 2, 'closure_facts': 5, 'new_facts': 2}
+fixpoint {'iteration': 2, 'derived_facts': 3, 'closure_facts': 6, 'new_facts': 1}
+fixpoint {'iteration': 3, 'derived_facts': 3, 'closure_facts': 6, 'new_facts': 0}
+fixpoint {'iteration': 1, 'derived_facts': 2, 'closure_facts': 5, 'new_facts': 2}
+ok
+test_full_audit_and_greedy (test_audit.TestAudit.test_full_audit_and_greedy) ... audited h: 1 queries, 2 rules
+ok
+test_hash_integrity (test_audit.TestAudit.test_hash_integrity) ... ok
+test_natural_conversion (test_audit.TestAudit.test_natural_conversion) ... ok
+test_orientation_and_inverse (test_audit.TestAudit.test_orientation_and_inverse) ... ok
+test_reverse_delete_joint_vs_loro (test_audit.TestAudit.test_reverse_delete_joint_vs_loro) ... ok
+test_undefined_and_empty_exact (test_audit.TestAudit.test_undefined_and_empty_exact) ... ok
+test_native_roundtrip_and_missing_query (test_native.NativeTest.test_native_roundtrip_and_missing_query) ... audited r: 2 queries, 1 rules
+ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.021s
+
+OK

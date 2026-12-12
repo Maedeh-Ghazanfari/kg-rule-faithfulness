@@ -1,0 +1,137 @@
+{
+  "output_root": "/content/drive/MyDrive/RuleOnly_Audit_v9",
+  "experiments": [
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v1",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "max_v1",
+      "source": "max",
+      "model_ab": "/content/drive/MyDrive/MaxNeuralLP_repro/rules/fb237_v1_max_classification/model_AB.json",
+      "threshold": "/content/drive/MyDrive/MaxNeuralLP_repro/results/fb15k237_v1/threshold.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v1",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "rnnlogic_v1",
+      "source": "rnnlogic",
+      "rules": "/content/drive/MyDrive/RNNLogic_repro/v1/rules.jsonl.gz",
+      "native_predictions": "/content/drive/MyDrive/RNNLogic_repro/v1/native_test.jsonl.gz",
+      "source_metadata": "/content/drive/MyDrive/RNNLogic_repro/v1/native_metadata.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v2",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "max_v2",
+      "source": "max",
+      "model_ab": "/content/drive/MyDrive/MaxNeuralLP_repro/rules/fb237_v2_max_classification/model_AB.json",
+      "threshold": "/content/drive/MyDrive/MaxNeuralLP_repro/results/fb15k237_v2/threshold.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v2",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "rnnlogic_v2",
+      "source": "rnnlogic",
+      "rules": "/content/drive/MyDrive/RNNLogic_repro/v2/rules.jsonl.gz",
+      "native_predictions": "/content/drive/MyDrive/RNNLogic_repro/v2/native_test.jsonl.gz",
+      "source_metadata": "/content/drive/MyDrive/RNNLogic_repro/v2/native_metadata.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v3",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "max_v3",
+      "source": "max",
+      "model_ab": "/content/drive/MyDrive/MaxNeuralLP_repro/rules/fb237_v3_max_classification/model_AB.json",
+      "threshold": "/content/drive/MyDrive/MaxNeuralLP_repro/results/fb15k237_v3/threshold.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v3",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "rnnlogic_v3",
+      "source": "rnnlogic",
+      "rules": "/content/drive/MyDrive/RNNLogic_repro/v3/rules.jsonl.gz",
+      "native_predictions": "/content/drive/MyDrive/RNNLogic_repro/v3/native_test.jsonl.gz",
+      "source_metadata": "/content/drive/MyDrive/RNNLogic_repro/v3/native_metadata.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v4",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "max_v4",
+      "source": "max",
+      "model_ab": "/content/drive/MyDrive/MaxNeuralLP_repro/rules/fb237_v4_max_classification/model_AB.json",
+      "threshold": "/content/drive/MyDrive/MaxNeuralLP_repro/results/fb15k237_v4/threshold.json"
+    },
+    {
+      "benchmark": "/content/drive/MyDrive/Shared_Benchmarks/fb237_v4",
+      "mode": "all",
+      "split": "test",
+      "greedy": false,
+      "fixpoint": true,
+      "fixpoint_limits": {
+        "max_iter": 10,
+        "max_facts": 2000000,
+        "max_seconds": 1800
+      },
+      "name": "rnnlogic_v4",
+      "source": "rnnlogic",
+      "rules": "/content/drive/MyDrive/RNNLogic_repro/v4/rules.jsonl.gz",
+      "native_predictions": "/content/drive/MyDrive/RNNLogic_repro/v4/native_test.jsonl.gz",
+      "source_metadata": "/content/drive/MyDrive/RNNLogic_repro/v4/native_metadata.json"
+    }
+  ]
+}

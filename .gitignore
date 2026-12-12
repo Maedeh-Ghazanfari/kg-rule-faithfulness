@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.npz
+*.jsonl.gz
+*.pt
+*.ckpt
+data/
+results/

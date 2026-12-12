@@ -1,0 +1,53 @@
+{
+  "benchmark": "FB15K-237 v1 (GraIL inductive split, Teru et al. 2020)",
+  "split_seed": 42,
+  "train_seed": 33,
+  "observed_fraction": 0.75,
+  "train_negative_seed": 45,
+  "valid_negative_seed": 43,
+  "test_negative_seed": 44,
+  "neg_distance": 3,
+  "neg_directed": true,
+  "valid_context": "T",
+  "counts": {
+    "T": 4245,
+    "T_I": 3184,
+    "T_M": 1061,
+    "V": 489,
+    "S_I": 1993,
+    "S_M": 205,
+    "train_examples": 2122,
+    "valid_examples": 978,
+    "test_examples": 410
+  },
+  "example_files": {
+    "train": "train_cls.tsv",
+    "valid": "valid_cls.tsv",
+    "test": "test_cls.tsv"
+  },
+  "contexts": {
+    "train": "T_I (+ T_M entities as constants)",
+    "valid": "T (+ V entities)",
+    "test": "S_I (+ S_M entities)"
+  },
+  "verified_against_v7": {
+    "valid_test_example_columns_byte_exact": true,
+    "score_max_abs_dev": 0.0,
+    "test_f1_reproduced": 50.77399380804953
+  },
+  "notes": [
+    "train_cls.tsv is new vs v7: positives=T_M, context=T_I, negatives seed SPLIT_SEED+3",
+    "model scores are NOT part of the shared benchmark (model-specific)"
+  ],
+  "files_sha256_16": {
+    "T.txt": "74ef3120fe38a22e",
+    "V.txt": "d4c2698d7dc36c0d",
+    "S_I.txt": "049829f7047ecf0e",
+    "S_M.txt": "c79d39372be30a38",
+    "T_I.txt": "3844a94edeb94ead",
+    "T_M.txt": "0d6000e6271c7392",
+    "train_cls.tsv": "16cae5f1b9b9a10a",
+    "valid_cls.tsv": "302c077418b21ff5",
+    "test_cls.tsv": "120f8beb992fcf3d"
+  }
+}
