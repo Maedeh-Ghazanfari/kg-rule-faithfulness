@@ -1,9 +1,35 @@
-.venv/
+# Python & Jupyter
 __pycache__/
-*.pyc
-*.npz
-*.jsonl.gz
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large model artifacts & extracted rule dumps
+*.pckl
+*.pkl
 *.pt
+*.pth
 *.ckpt
+*.h5
+checkpoints/
+**/model_AB.json
+
+# Per-triple score dumps & raw benchmark data
+**/test_examples_scores.tsv
+**/valid_examples_scores.tsv
+pt_datasets/
 data/
-results/
+datasets/
+
+# Logs
+*.log
+wandb/
