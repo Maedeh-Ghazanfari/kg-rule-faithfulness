@@ -1,0 +1,59 @@
+﻿{
+  "dataset": "WN18RR_v1",
+  "variant": "official_rnnlogic_em_entity_feature_none",
+  "seed": 33,
+  "note": "Saved from verified Kaggle T4 run log (percentages rounded to 2 decimals).",
+  "best_epoch": 1,
+  "best_valid_mrr": 0.5536,
+  "epoch_logs": [
+    {"epoch": 1, "valid_mrr": 0.5536, "time_s": 131.5},
+    {"epoch": 2, "valid_mrr": 0.5510, "time_s": 130.8},
+    {"epoch": 3, "valid_mrr": 0.5496, "time_s": 130.4},
+    {"epoch": 4, "valid_mrr": 0.5495, "time_s": 131.0},
+    {"epoch": 5, "valid_mrr": 0.5480, "time_s": 131.1}
+  ],
+  "rule_pool_diff": {
+    "beam_raw_total": 16542,
+    "empty_beam_dropped": 72,
+    "unique_all_len1_5": 9285,
+    "pre_em_mined_all": 1386,
+    "post_em_kept_mined_all": 1386,
+    "post_em_dropped_mined_all": 0,
+    "fwd_pre_em_mined": 683,
+    "fwd_post_em_total": 4652,
+    "fwd_novel_le3": 3929,
+    "fwd_novel_len4": 40
+  },
+  "grounding_audit_fwd": {
+    "kept_mined_le3": {"total": 683, "fires_T": 683, "fires_SI": 634, "hits_test_pos": 176, "hits_test_neg": 113},
+    "novel_em_le3": {"total": 3929, "fires_T": 3397, "fires_SI": 2876, "hits_test_pos": 35, "hits_test_neg": 322},
+    "novel_em_len4": {"total": 40, "fires_T": 32, "fires_SI": 32, "hits_test_pos": 1, "hits_test_neg": 8},
+    "test_pos_covered_mined": 153,
+    "test_pos_new_only_novel": 1,
+    "test_neg_covered_mined": 69,
+    "test_neg_new_only_novel": 110
+  },
+  "snapshot_B_ablation": {
+    "1_Native_Linear (4652 fwd)": {"rules": 4652, "f1": 84.15, "prec": 91.82, "rec": 77.66, "faith": 100.00, "dis": 0, "ben": 0, "harm": 0},
+    "2_PosWeights_Only (sum+cnt)": {"rules": 544, "f1": 84.09, "prec": 90.24, "rec": 78.72, "faith": 98.67, "dis": 5, "ben": 2, "harm": 3},
+    "3_No_PathCounts (bin sum +/-)": {"rules": 4652, "f1": 83.63, "prec": 92.86, "rec": 76.06, "faith": 98.67, "dis": 5, "ben": 2, "harm": 3},
+    "4_Best_Boolean_OR (cal. beta)": {"rules": 207, "f1": 84.15, "prec": 91.82, "rec": 77.66, "faith": 96.81, "dis": 12, "ben": 6, "harm": 6},
+    "5_Boolean_OR (w > beta_nat)": {"rules": 42, "f1": 81.21, "prec": 94.37, "rec": 71.28, "faith": 94.41, "dis": 21, "ben": 7, "harm": 14},
+    "6a_Top-54_Linear (sum+cnt)": {"rules": 54, "f1": 80.97, "prec": 93.71, "rec": 71.28, "faith": 94.68, "dis": 20, "ben": 6, "harm": 14},
+    "6b_Top-54_Boolean_OR": {"rules": 54, "f1": 80.97, "prec": 93.71, "rec": 71.28, "faith": 94.68, "dis": 20, "ben": 6, "harm": 14}
+  },
+  "weight_audit": {
+    "fwd_total": 4652,
+    "fwd_mined": 683,
+    "fwd_novel": 3969,
+    "zero_weight_exact": 2337,
+    "pos_weight_total": 544,
+    "pos_weight_mined": 420,
+    "pos_weight_novel": 124,
+    "neg_weight_total": 1771,
+    "best_bool_or_mined": 163,
+    "best_bool_or_novel": 44,
+    "top54_mined": 49,
+    "top54_novel": 5
+  }
+}
