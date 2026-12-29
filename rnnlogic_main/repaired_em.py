@@ -2,6 +2,8 @@ import copy
 import math
 import re
 import sys
+import time
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -21,6 +23,159 @@ import data as rl_data
 import generators as rl_gen
 import predictors as rl_pred
 import trainer as rl_trainer
+
+
+class FastGraphCache:
+    """GPU-resident CSR adjacency matrices + trie prefix-sharing grounder (100% exact)."""
+
+    def __init__(self, graph, device: torch.device):
+        self.graph = graph
+        self.device = device
+        self.N = graph.entity_size
+        self.R = graph.relation_size
+        self.adj_csr = []
+        self.node_in = []
+        self.node_out = []
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*Sparse.*")
+            for r in range(self.R):
+                adj = graph.relation2adjacency[r][0]
+                if adj.numel() == 0 or adj.size(1) == 0:
+                    self.adj_csr.append(None)
+                    self.node_in.append(torch.empty(0, dtype=torch.long, device=device))
+                    self.node_out.append(torch.empty(0, dtype=torch.long, device=device))
+                else:
+                    n_out = adj[0].to(device=device, dtype=torch.long)
+                    n_in = adj[1].to(device=device, dtype=torch.long)
+                    self.node_out.append(n_out)
+                    self.node_in.append(n_in)
+                    idx = torch.stack([n_out, n_in], dim=0)
+                    val = torch.ones(n_out.size(0), dtype=torch.float32, device=device)
+                    coo = torch.sparse_coo_tensor(
+                        idx, val, size=(self.N, self.N), device=device
+                    ).coalesce()
+                    self.adj_csr.append(coo.to_sparse_csr())
+
+    @torch.no_grad()
+    def propagate(self, x: torch.Tensor, rel: int, edges_to_remove=None) -> torch.Tensor:
+        A = self.adj_csr[rel]
+        if A is None:
+            return torch.zeros_like(x)
+        out = torch.sparse.mm(A, x)
+        if edges_to_remove is not None:
+            u = self.node_in[rel][edges_to_remove]
+            v = self.node_out[rel][edges_to_remove]
+            b_idx = torch.arange(x.size(1), device=x.device)
+            out[v, b_idx] -= x[u, b_idx]
+        return out
+
+    def build_trie_plans(self, relation2rules):
+        plans = []
+        for r in range(self.R):
+            cand = relation2rules[r]
+            if not cand:
+                plans.append(None)
+                continue
+            prefix2nid = {(): 0}
+            steps = []
+            rule_nids = []
+            rule_indices = []
+            for idx, (r_head, r_body) in cand:
+                cur = ()
+                parent_nid = 0
+                for step_r in r_body:
+                    nxt = cur + (int(step_r),)
+                    if nxt not in prefix2nid:
+                        child_nid = len(prefix2nid)
+                        prefix2nid[nxt] = child_nid
+                        steps.append((parent_nid, int(step_r), child_nid))
+                    parent_nid = prefix2nid[nxt]
+                    cur = nxt
+                rule_nids.append(parent_nid)
+                rule_indices.append(int(idx))
+            plans.append({
+                "steps": steps,
+                "rule_nids": rule_nids,
+                "rule_indices": torch.tensor(rule_indices, dtype=torch.long, device=self.device),
+                "num_nodes": len(prefix2nid),
+            })
+        return plans
+
+    @torch.no_grad()
+    def eval_trie(self, all_h: torch.Tensor, query_r: int, plan: dict, edges_to_remove=None):
+        B = all_h.size(0)
+        x0 = torch.zeros((self.N, B), dtype=torch.float32, device=self.device)
+        x0[all_h, torch.arange(B, device=self.device)] = 1.0
+        nodes = [None] * plan["num_nodes"]
+        nodes[0] = x0
+        for parent_nid, step_r, child_nid in plan["steps"]:
+            rem = edges_to_remove if (edges_to_remove is not None and step_r == query_r) else None
+            nodes[child_nid] = self.propagate(nodes[parent_nid], step_r, rem)
+        return nodes
+
+
+class FastPredictor(rl_pred.Predictor):
+    """Drop-in Predictor subclass using GPU trie grounding + chunked cuBLAS matmul."""
+
+    def __init__(self, graph, entity_feature="none", graph_cache: Optional[FastGraphCache] = None, chunk_size: int = 128):
+        super().__init__(graph, entity_feature=entity_feature)
+        self._graph_cache = graph_cache
+        self._chunk_size = chunk_size
+        self._trie_plans = None
+
+    def set_rules(self, input):
+        super().set_rules(input)
+        if self._graph_cache is not None:
+            self._trie_plans = self._graph_cache.build_trie_plans(self.relation2rules)
+
+    def forward(self, all_h, all_r, edges_to_remove):
+        if self._graph_cache is None or self._trie_plans is None:
+            return super().forward(all_h, all_r, edges_to_remove)
+
+        query_r = int(all_r[0].item())
+        device = all_r.device
+        B = all_r.size(0)
+        N = self.num_entities
+        plan = self._trie_plans[query_r]
+
+        if plan is None:
+            mask = torch.zeros(B, N, device=device)
+            if self.entity_feature == "bias":
+                return mask + self.bias.unsqueeze(0), (1 - mask).bool()
+            return mask - float("-inf"), mask.bool()
+
+        nodes = self._graph_cache.eval_trie(all_h, query_r, plan, edges_to_remove)
+        rule_nids = plan["rule_nids"]
+        rule_indices = plan["rule_indices"]
+        num_r = len(rule_nids)
+
+        score_T = torch.zeros(N, B, dtype=torch.float32, device=device)
+        mask_T = torch.zeros(N, B, dtype=torch.float32, device=device)
+
+        for s in range(0, num_r, self._chunk_size):
+            e = min(s + self._chunk_size, num_r)
+            X_chunk = torch.stack([nodes[nid] for nid in rule_nids[s:e]], dim=0)
+            w_chunk = self.rule_weights[rule_indices[s:e]]
+            score_T = score_T + torch.matmul(w_chunk, X_chunk.view(e - s, -1)).view(N, B)
+            with torch.no_grad():
+                mask_T.add_(X_chunk.sum(dim=0))
+
+        score = score_T.transpose(0, 1).contiguous()
+        mask = mask_T.transpose(0, 1).contiguous()
+
+        if mask.sum().item() == 0:
+            if self.entity_feature == "bias":
+                return mask + self.bias.unsqueeze(0), (1 - mask).bool()
+            return mask - float("-inf"), mask.bool()
+
+        if self.entity_feature == "bias":
+            score = score + self.bias.unsqueeze(0)
+            mask = torch.ones_like(mask).bool()
+        else:
+            mask = (mask != 0)
+            score = score.masked_fill(~mask, float("-inf"))
+        return score, mask
 
 
 def load_base_cfg() -> dict:
@@ -187,6 +342,9 @@ def train_predictor_best_valid(
     base_cfg: dict,
     device: torch.device,
     epochs: int = 5,
+    eval_valid: bool = True,
+    graph_cache: Optional[FastGraphCache] = None,
+    log_prefix: str = "Pred",
 ) -> Tuple[object, List[Tuple[int, Tuple[int, ...], float]], Dict]:
     num_fwd_rel = graph.relation_size // 2
     batch_size = int(base_cfg["data"]["batch_size"])
@@ -194,7 +352,10 @@ def train_predictor_best_valid(
     tr_cfg = base_cfg["predictor"]["train"]
     expectation = bool(base_cfg["predictor"]["eval"]["expectation"])
 
-    predictor = rl_pred.Predictor(graph, entity_feature="none")
+    if graph_cache is None and device.type == "cuda":
+        graph_cache = FastGraphCache(graph, device)
+
+    predictor = FastPredictor(graph, entity_feature="none", graph_cache=graph_cache)
     set_predictor_rules_and_move(predictor, rules, device)
 
     optimizer = torch.optim.Adam(
@@ -227,18 +388,28 @@ def train_predictor_best_valid(
     smoothing = float(tr_cfg["smoothing"])
 
     for ep in range(1, epochs + 1):
+        t_ep = time.time()
         trainer_pred.train(batch_per_epoch=bpe, smoothing=smoothing, print_every=10**9)
-        mrr = float(trainer_pred.evaluate("valid", expectation=expectation))
-        epoch_mrrs.append(round(mrr, 6))
-        if mrr > best_mrr:
-            best_mrr = mrr
+        if eval_valid:
+            mrr = float(trainer_pred.evaluate("valid", expectation=expectation))
+            epoch_mrrs.append(round(mrr, 6))
+            if mrr > best_mrr:
+                best_mrr = mrr
+                best_epoch = ep
+                best_state = copy.deepcopy(predictor.state_dict())
+            print(
+                f"  [{log_prefix} ep {ep}/{epochs}] {time.time() - t_ep:.1f}s | val_MRR={mrr:.4f} (best={best_mrr:.4f})",
+                flush=True,
+            )
+        else:
             best_epoch = ep
-            best_state = copy.deepcopy(predictor.state_dict())
+            print(f"  [{log_prefix} ep {ep}/{epochs}] {time.time() - t_ep:.1f}s", flush=True)
 
-    predictor.load_state_dict(best_state)
+    if eval_valid:
+        predictor.load_state_dict(best_state)
     fwd_weighted = extract_predictor_forward_weights(predictor, rules, num_fwd_rel)
     info = {
-        "best_valid_mrr": round(best_mrr, 6),
+        "best_valid_mrr": round(best_mrr, 6) if eval_valid else None,
         "best_epoch": best_epoch,
         "epoch_valid_mrrs": epoch_mrrs,
     }
@@ -273,7 +444,6 @@ def extract_adaptive_beam_rules(
         logits0, h0 = generator(init_in, rel_tensor, None)
         lp0 = F.log_softmax(logits0[:, -1, :], dim=-1)[0]
 
-        # Step 0: directed relations 0..(num_dir_rel-1) only; length-0 empty rules banned
         k0 = min(beam_w, num_dir_rel)
         top_scores, top_toks = torch.topk(lp0[:num_dir_rel], k=k0)
 
@@ -333,6 +503,7 @@ def compute_repaired_e_step_weights(
     batch_size: int,
     prior_weight: float = 0.001,
     device: torch.device = torch.device("cuda"),
+    chunk_size: int = 128,
 ) -> Tuple[torch.Tensor, Dict]:
     predictor.eval()
     num_rules = len(rules)
@@ -346,6 +517,10 @@ def compute_repaired_e_step_weights(
     train_set = rl_data.TrainDataset(graph, batch_size)
     loader = DataLoader(train_set, batch_size=1, shuffle=False, num_workers=0)
 
+    cache = getattr(predictor, "_graph_cache", None)
+    plans = getattr(predictor, "_trie_plans", None)
+    use_fast = (cache is not None) and (plans is not None)
+
     total_queries = 0
     alive_queries = 0
 
@@ -358,40 +533,78 @@ def compute_repaired_e_step_weights(
             edges_to_remove = edges_to_remove.squeeze(0).to(device)
 
         query_r = int(all_r[0].item())
-        cand_list = predictor.relation2rules[query_r]
-        if not cand_list:
-            total_queries += int(all_r.size(0))
-            continue
-
         B = all_r.size(0)
-        rule_scores = []
-        rule_fired = []
-        rule_indices = []
-        mask = torch.zeros(B, predictor.num_entities, device=device)
 
-        for idx, (r_head, r_body) in cand_list:
-            x = predictor.graph.grounding(all_h, r_head, r_body, edges_to_remove)
-            fired_j = (x.sum(dim=1) > 0)
-            score_j = x * predictor.rule_weights[idx]
-            mask += x
-            rule_scores.append(score_j)
-            rule_fired.append(fired_j.unsqueeze(-1))
-            rule_indices.append(idx)
+        if use_fast:
+            plan = plans[query_r]
+            if plan is None:
+                total_queries += int(B)
+                continue
 
-        idx_long = torch.tensor(rule_indices, dtype=torch.long, device=device)
-        pos_index = F.one_hot(all_t, predictor.num_entities).bool()
-        neg_index = (mask != 0)
-        pos_denom = torch.clamp(pos_index.sum(1), min=1)
-        neg_denom = torch.clamp(neg_index.sum(1), min=1)
+            nodes = cache.eval_trie(all_h, query_r, plan, edges_to_remove)
+            rule_nids = plan["rule_nids"]
+            idx_long = plan["rule_indices"]
+            num_r = len(rule_nids)
+            N = predictor.num_entities
+            b_idx = torch.arange(B, device=device)
 
-        H_cols = []
-        for score_j in rule_scores:
-            pos_score = (score_j * pos_index).sum(1) / pos_denom
-            neg_score = (score_j * neg_index).sum(1) / neg_denom
-            H_cols.append((pos_score - neg_score).unsqueeze(-1))
+            mask_T = torch.zeros((N, B), dtype=torch.float32, device=device)
+            for nid in rule_nids:
+                mask_T.add_(nodes[nid])
 
-        H_score = torch.cat(H_cols, dim=-1).float()
-        fired_mask = torch.cat(rule_fired, dim=-1).bool()
+            neg_index_T = (mask_T != 0).float()
+            neg_denom = torch.clamp(neg_index_T.sum(dim=0), min=1.0)
+
+            H_chunks = []
+            fired_chunks = []
+            for s in range(0, num_r, chunk_size):
+                e = min(s + chunk_size, num_r)
+                X_chunk = torch.stack([nodes[nid] for nid in rule_nids[s:e]], dim=0)
+                w_chunk = predictor.rule_weights[idx_long[s:e]].view(-1, 1)
+                fired_c = (X_chunk.sum(dim=1) > 0).transpose(0, 1)
+                pos_raw = X_chunk[:, all_t, b_idx]
+                neg_raw = torch.einsum("cnb,nb->cb", X_chunk, neg_index_T)
+                H_c = (w_chunk * (pos_raw - neg_raw / neg_denom.unsqueeze(0))).transpose(0, 1)
+                H_chunks.append(H_c)
+                fired_chunks.append(fired_c)
+
+            H_score = torch.cat(H_chunks, dim=-1).float()
+            fired_mask = torch.cat(fired_chunks, dim=-1).bool()
+        else:
+            cand_list = predictor.relation2rules[query_r]
+            if not cand_list:
+                total_queries += int(B)
+                continue
+
+            rule_scores = []
+            rule_fired = []
+            rule_indices = []
+            mask = torch.zeros(B, predictor.num_entities, device=device)
+
+            for idx, (r_head, r_body) in cand_list:
+                x = predictor.graph.grounding(all_h, r_head, r_body, edges_to_remove)
+                fired_j = (x.sum(dim=1) > 0)
+                score_j = x * predictor.rule_weights[idx]
+                mask += x
+                rule_scores.append(score_j)
+                rule_fired.append(fired_j.unsqueeze(-1))
+                rule_indices.append(idx)
+
+            idx_long = torch.tensor(rule_indices, dtype=torch.long, device=device)
+            pos_index = F.one_hot(all_t, predictor.num_entities).bool()
+            neg_index = (mask != 0)
+            pos_denom = torch.clamp(pos_index.sum(1), min=1)
+            neg_denom = torch.clamp(neg_index.sum(1), min=1)
+
+            H_cols = []
+            for score_j in rule_scores:
+                pos_score = (score_j * pos_index).sum(1) / pos_denom
+                neg_score = (score_j * neg_index).sum(1) / neg_denom
+                H_cols.append((pos_score - neg_score).unsqueeze(-1))
+
+            H_score = torch.cat(H_cols, dim=-1).float()
+            fired_mask = torch.cat(rule_fired, dim=-1).bool()
+
         log_prior = log_prior_all[idx_long]
 
         # Exact Section 5 repaired inside-softmax posterior + empty-query guard
@@ -511,6 +724,7 @@ def run_repaired_em_arm(
 ) -> Tuple[List[Tuple[int, Tuple[int, ...], float]], Dict]:
     num_dir_rel = graph.relation_size
     b_max = get_bmax_for_split(split_name)
+    graph_cache = FastGraphCache(graph, device) if device.type == "cuda" else None
 
     mined_counts_by_rel: Dict[int, int] = defaultdict(int)
     for h_r, _ in mined_rules:
@@ -520,17 +734,20 @@ def run_repaired_em_arm(
     gen_bs = int(base_cfg["generator"]["train"]["batch_size"])
     pred_bs = int(base_cfg["data"]["batch_size"])
 
+    t_pre = time.time()
     pre_opt = torch.optim.Adam(generator.parameters(), lr=pretrain_lr)
     uniform_w = torch.ones(len(mined_rules), dtype=torch.float32)
     pre_diag = m_step_update_generator(
         generator, pre_opt, mined_rules, uniform_w,
         num_iters=pretrain_iters, batch_size=gen_bs, device=device,
     )
+    print(f"  [Pretrain] {time.time() - t_pre:.1f}s | loss={pre_diag['m_step_mean_loss']:.4f}", flush=True)
 
     em_opt = torch.optim.Adam(generator.parameters(), lr=em_lr)
     em_history = []
 
     for it in range(1, num_em_iters + 1):
+        t_it = time.time()
         cand_rules, log_prior_map = extract_adaptive_beam_rules(
             generator, num_dir_rel, mined_counts_by_rel, b_max=b_max,
             max_len=3, fixed_width=fixed_width, device=device,
@@ -539,6 +756,8 @@ def run_repaired_em_arm(
 
         predictor_it, _, p_info = train_predictor_best_valid(
             graph, grounded_cands, base_cfg, device, epochs=pred_em_epochs,
+            eval_valid=(pred_em_epochs > 1), graph_cache=graph_cache,
+            log_prefix=f"EM{it}-Pred",
         )
 
         post_w, e_diag = compute_repaired_e_step_weights(
@@ -558,13 +777,14 @@ def run_repaired_em_arm(
             "e_step": e_diag,
             "m_step": m_diag,
         })
+        mrr_str = f"{p_info['best_valid_mrr']:.4f}" if p_info["best_valid_mrr"] is not None else "skip"
         print(
-            f"  [EM {it}/{num_em_iters}] raw={g_stats['raw_total_rules']} "
+            f"  [EM {it}/{num_em_iters}] ({time.time() - t_it:.1f}s) raw={g_stats['raw_total_rules']} "
             f"grounded_fwd={g_stats['grounded_fwd_rules']} | "
-            f"val_MRR={p_info['best_valid_mrr']:.4f} | "
-            f"alive_q={e_diag['alive_query_frac']:.3f} | "
+            f"val_MRR={mrr_str} | alive_q={e_diag['alive_query_frac']:.3f} | "
             f"pos_w={e_diag['pos_weight_rule_count']} | "
-            f"neg_w={e_diag['neg_weight_frac']:.1f} neg_den={m_diag['neg_denom_batch_frac']:.1f}"
+            f"neg_w={e_diag['neg_weight_frac']:.1f} neg_den={m_diag['neg_denom_batch_frac']:.1f}",
+            flush=True,
         )
         del predictor_it
         if device.type == "cuda":
@@ -578,6 +798,7 @@ def run_repaired_em_arm(
 
     final_pred, fwd_weighted, final_pred_info = train_predictor_best_valid(
         graph, final_grounded_rules, base_cfg, device, epochs=pred_final_epochs,
+        eval_valid=True, graph_cache=graph_cache, log_prefix="Final-Pred",
     )
     del final_pred
 

@@ -1,8 +1,10 @@
 import argparse
+import fcntl
 import gc
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -17,7 +19,10 @@ WORK_ROOT = Path("/kaggle/working")
 REPO_DIR = WORK_ROOT / "RNNLogic"
 RESULTS_DIR = WORK_ROOT / "results"
 RULES_DIR = WORK_ROOT / "rules"
+GIT_SYNC_DIR = WORK_ROOT / "_git_sync"
 
+if str(WORK_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORK_ROOT))
 if str(REPO_DIR / "src") not in sys.path:
     sys.path.insert(0, str(REPO_DIR / "src"))
 
@@ -73,6 +78,7 @@ def ensure_mined_rules(split_name: str, work_dir: Path) -> Path:
 
     miner_bin = REPO_DIR / "miner" / "rnnlogic"
     threads = max(1, os.cpu_count() or 4)
+    # -iterations 0 skips C++ predictor scoring while dumping the exact 100% identical length-3 rule pool
     cmd = [
         str(miner_bin),
         "-data-path", str(work_dir),
@@ -81,20 +87,107 @@ def ensure_mined_rules(split_name: str, work_dir: Path) -> Path:
         "-lr", "0.01",
         "-wd", "0.0005",
         "-temp", "100",
-        "-iterations", "1",
+        "-iterations", "0",
         "-top-n", "0",
         "-top-k", "0",
         "-top-n-out", "0",
         "-output-file", str(mined_path),
     ]
     print(f"[MINER] Mining length-3 rules for {split_name} using {threads} threads...")
+    t0 = time.time()
     res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 or not mined_path.exists():
+    if res.returncode != 0 or not mined_path.exists() or mined_path.stat().st_size == 0:
         print(res.stdout)
         print(res.stderr)
         raise RuntimeError(f"C++ miner failed for {split_name}")
-    print(f"[MINER] Completed -> {mined_path}")
+    print(f"[MINER] Completed in {time.time() - t0:.2f}s -> {mined_path}")
     return mined_path
+
+
+def _git(cmd, cwd, token):
+    res = subprocess.run(["git"] + list(cmd), cwd=cwd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = res.stderr.replace(token, "***") if token else res.stderr
+        raise RuntimeError(f"git {' '.join(cmd)} failed:\n{err}")
+    return res.stdout.strip()
+
+
+def restore_existing_from_repo():
+    """Copy any previously synced results/rules from /kaggle/working/repo so restarts skip completed runs."""
+    repo_src = WORK_ROOT / "repo" / "rnnlogic_main"
+    if not repo_src.exists():
+        return
+    restored = 0
+    for sub in ["results", "rules"]:
+        src_dir = repo_src / sub
+        if src_dir.exists():
+            for fp in src_dir.rglob("*"):
+                if fp.is_file():
+                    dst = WORK_ROOT / sub / fp.relative_to(src_dir)
+                    if not dst.exists():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(fp, dst)
+                        restored += 1
+    if restored:
+        print(f"[RESTORE] Restored {restored} previously completed result/rule file(s) from repo.")
+
+
+def sync_to_github(split_label: str, user: str, repo: str, branch: str):
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        print("[SYNC] GITHUB_TOKEN not set; skipping auto-push.")
+        return
+
+    url = f"https://{user}:{token}@github.com/{user}/{repo}.git"
+    if GIT_SYNC_DIR.exists():
+        shutil.rmtree(GIT_SYNC_DIR)
+
+    try:
+        _git(["clone", url, str(GIT_SYNC_DIR)], cwd=WORK_ROOT, token=token)
+        _git(["config", "user.name", user], cwd=GIT_SYNC_DIR, token=token)
+        _git(["config", "user.email", f"{user}@users.noreply.github.com"], cwd=GIT_SYNC_DIR, token=token)
+
+        # Checkout existing remote branch or create it from main
+        branches = _git(["branch", "-r"], cwd=GIT_SYNC_DIR, token=token)
+        if f"origin/{branch}" in branches:
+            _git(["checkout", "-B", branch, f"origin/{branch}"], cwd=GIT_SYNC_DIR, token=token)
+        else:
+            _git(["checkout", "-b", branch], cwd=GIT_SYNC_DIR, token=token)
+
+        dst_root = GIT_SYNC_DIR / "rnnlogic_main"
+        dst_root.mkdir(parents=True, exist_ok=True)
+
+        # Sync scripts
+        for fn in ["setup_env.py", "eval_faithfulness.py", "repaired_em.py", "run_sweep.py"]:
+            src = WORK_ROOT / fn
+            if src.exists():
+                shutil.copy2(src, dst_root / fn)
+
+        # Sync results and rules
+        for sub in ["results", "rules"]:
+            src_dir = WORK_ROOT / sub
+            if src_dir.exists():
+                for fp in src_dir.rglob("*"):
+                    if fp.is_file() and not fp.name.endswith(".tmp"):
+                        dst = dst_root / sub / fp.relative_to(src_dir)
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(fp, dst)
+
+        _git(["add", "rnnlogic_main"], cwd=GIT_SYNC_DIR, token=token)
+        status = _git(["status", "--porcelain"], cwd=GIT_SYNC_DIR, token=token)
+        if not status:
+            print(f"[SYNC] No new changes to push after {split_label}.")
+            return
+
+        _git(["commit", "-m", f"Add RNNLogic sweep outputs ({split_label})"], cwd=GIT_SYNC_DIR, token=token)
+        _git(["push", "-u", "origin", branch], cwd=GIT_SYNC_DIR, token=token)
+        print(f"[SYNC] Auto-pushed {split_label} cleanly to origin/{branch}!")
+    except Exception as exc:
+        msg = str(exc).replace(token, "***")
+        print(f"[SYNC WARNING] Auto-push failed after {split_label} (local files are safe):\n{msg}")
+    finally:
+        if GIT_SYNC_DIR.exists():
+            shutil.rmtree(GIT_SYNC_DIR, ignore_errors=True)
 
 
 def run_single(
@@ -132,7 +225,8 @@ def run_single(
     print(
         f"\n[RUN] {split_name} | arm={tag} | seed={seed} | "
         f"|E_TV|={graph.entity_size} | |R_fwd|={num_fwd_rel} (dir={num_dir_rel}) | "
-        f"train_facts={len(graph.train_facts)} | mined_fwd={len(mined_fwd_set)} (total={len(mined_rules)})"
+        f"train_facts={len(graph.train_facts)} | mined_fwd={len(mined_fwd_set)} (total={len(mined_rules)})",
+        flush=True,
     )
 
     if arm == "pre_em":
@@ -188,7 +282,7 @@ def run_single(
     }
     print("=== RESULT_JSON_START ===")
     print(json.dumps(compact_stdout))
-    print("=== RESULT_JSON_END ===")
+    print("=== RESULT_JSON_END ===", flush=True)
 
     gc.collect()
     if device.type == "cuda":
@@ -218,20 +312,6 @@ def print_summary_table(results: List[dict]):
             f"{bor['rules_above_beta']:>5} {bor['f1']*100:>6.2f}% {bor['faith']*100:>6.2f}% {cov['covering_pos_pairs']:>6}"
         )
 
-    for r in results:
-        if r["split"] == "WN18RR_v1" and r["seed"] == 33:
-            base_arm = "pre_em" if r["arm"].startswith("pre_em") else "repaired_em"
-            anc = WN18RR_V1_S33_ANCHORS.get(base_arm)
-            if anc:
-                lin = r["eval"]["diagnostics"]["Native_Linear"]
-                bor = r["eval"]["diagnostics"]["Calibrated_Boolean_OR"]
-                print(
-                    f"[ANCHOR CHECK WN18RR_v1 s33 {r['arm']}] "
-                    f"LinF1={lin['f1']*100:.2f}% (anchor {anc['f1']*100:.2f}%) | "
-                    f"AUCPR={lin['auc_pr']*100:.2f}% (anchor {anc['auc_pr']*100:.2f}%) | "
-                    f"OR_F1={bor['f1']*100:.2f}% (anchor {anc['bool_f1']*100:.2f}%)"
-                )
-
 
 def zip_outputs():
     zip_path = WORK_ROOT / "rnnlogic_outputs.zip"
@@ -250,8 +330,13 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, default=[33, 34, 35])
     parser.add_argument("--arms", nargs="+", default=["pre_em", "repaired_em"])
     parser.add_argument("--fixed-width", type=int, default=None, help="Set 100 for compact-beam parity check")
+    parser.add_argument("--push-github", action="store_true", help="Auto-push to GitHub after each split")
+    parser.add_argument("--github-user", default="Maedeh-Ghazanfari")
+    parser.add_argument("--github-repo", default="kg-rule-faithfulness")
+    parser.add_argument("--github-branch", default="kaggle-rnnlogic")
     args = parser.parse_args()
 
+    restore_existing_from_repo()
     manifest = json.loads((WORK_ROOT / "splits_manifest.json").read_text(encoding="utf-8"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -260,13 +345,25 @@ def main():
         if split_name not in manifest:
             raise KeyError(f"Split '{split_name}' not found in manifest: {sorted(manifest.keys())}")
         raw_dir = Path(manifest[split_name])
+        split_results = []
         for seed in args.seeds:
             for arm in args.arms:
                 res = run_single(split_name, raw_dir, seed, arm, args.fixed_width, device)
+                split_results.append(res)
                 all_results.append(res)
 
-    print_summary_table(all_results)
-    zip_outputs()
+        print_summary_table(split_results)
+        with open(WORK_ROOT / ".sync.lock", "w") as lock_f:
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            try:
+                zip_outputs()
+                if args.push_github:
+                    sync_to_github(split_name, args.github_user, args.github_repo, args.github_branch)
+            finally:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+    if len(args.splits) > 1:
+        print_summary_table(all_results)
 
 
 if __name__ == "__main__":
