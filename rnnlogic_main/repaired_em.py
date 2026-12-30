@@ -101,21 +101,24 @@ class FastGraphCache:
                 continue
             prefix2nid = {(): 0}
             steps = []
-            rule_nids = []
-            rule_indices = []
-            for idx, (r_head, r_body) in cand:
+            # Build trie steps in DFS lexicographic prefix order so free_parent_after
+            # keeps at most O(max_len) non-leaf tensors live at once while preserving
+            # original rule_nids / rule_indices ordering.
+            sorted_bodies = sorted({tuple(int(s) for s in r_body) for _, (_, r_body) in cand})
+            for r_body_t in sorted_bodies:
                 cur = ()
                 parent_nid = 0
-                for step_r in r_body:
-                    nxt = cur + (int(step_r),)
+                for step_r in r_body_t:
+                    nxt = cur + (step_r,)
                     if nxt not in prefix2nid:
                         child_nid = len(prefix2nid)
                         prefix2nid[nxt] = child_nid
-                        steps.append((parent_nid, int(step_r), child_nid))
+                        steps.append((parent_nid, step_r, child_nid))
                     parent_nid = prefix2nid[nxt]
                     cur = nxt
-                rule_nids.append(parent_nid)
-                rule_indices.append(int(idx))
+
+            rule_nids = [prefix2nid[tuple(int(s) for s in r_body)] for _, (_, r_body) in cand]
+            rule_indices = [int(idx) for idx, _ in cand]
 
             rule_nid_set = set(rule_nids)
             last_parent_step: Dict[int, int] = {}
@@ -187,7 +190,7 @@ class FastPredictor(rl_pred.Predictor):
             mask = torch.zeros(B, N, device=device)
             if self.entity_feature == "bias":
                 return mask + self.bias.unsqueeze(0), (1 - mask).bool()
-            return mask - float("-inf"), mask.bool()
+            return torch.full_like(mask, float("-inf")), mask.bool()
 
         nodes = self._graph_cache.eval_trie(all_h, query_r, plan, edges_to_remove)
         rule_nids = plan["rule_nids"]
@@ -212,7 +215,7 @@ class FastPredictor(rl_pred.Predictor):
         if mask.sum().item() == 0:
             if self.entity_feature == "bias":
                 return mask + self.bias.unsqueeze(0), (1 - mask).bool()
-            return mask - float("-inf"), mask.bool()
+            return torch.full_like(mask, float("-inf")), mask.bool()
 
         if self.entity_feature == "bias":
             score = score + self.bias.unsqueeze(0)
@@ -241,8 +244,10 @@ def parse_mined_rules(rule_file: Path, num_dir_rel: int) -> List[Tuple[int, Tupl
         toks = re.split(r"\s+", ln)
         if len(toks) < 2:
             continue
-        # Strip trailing float score (e.g. %.16lf from C++ miner or Laplace-PCA score)
-        if len(toks) >= 3 and ("." in toks[-1] or "e" in toks[-1].lower()):
+        # Strip trailing float score (e.g. %.16lf from C++ miner or Laplace-PCA score).
+        # Check len(toks) >= 2 so empty-body self-loop lines emitted by C++ miner
+        # (e.g. "5 0.0000000000000000") are stripped cleanly instead of crashing int().
+        if len(toks) >= 2 and not toks[-1].lstrip("-").isdigit():
             toks = toks[:-1]
         if len(toks) < 2:
             continue
@@ -426,6 +431,16 @@ def cap_mined_rules_train_only(
                     if b0_ == h_r and b2_ == h_r:
                         c13 = np.asarray(adj[b1_][pair_t, pair_h], dtype=np.float64).ravel()
                         self_cnt -= c13
+                    if b0_ == h_r and b1_ == h_r and np.any(eq_ht):
+                        self_cnt[eq_ht] -= diag_1[b2_][pair_t[eq_ht]]
+                    if b1_ == h_r and b2_ == h_r and np.any(eq_ht):
+                        self_cnt[eq_ht] -= diag_1[b0_][pair_h[eq_ht]]
+                    if b0_ == h_r and b1_ == h_r and b2_ == h_r and np.any(eq_ht):
+                        self_cnt[eq_ht] += 1.0
+                elif L > 3:
+                    raise NotImplementedError(
+                        f"Exact leave-one-edge-out self_cnt not implemented for L={L} when h_r in body"
+                    )
                 self_cnt = np.clip(self_cnt, 0.0, raw_cnt)
 
             excl_cnt = raw_cnt - self_cnt
@@ -619,9 +634,11 @@ def train_predictor_best_valid(
         t_ep = time.time()
         trainer_pred.train(batch_per_epoch=bpe, smoothing=smoothing, print_every=10**9)
         if graph_cache is not None:
-            max_path_seen = max(max_path_seen, graph_cache.check_float32_exactness(f"{log_prefix}_ep{ep}"))
+            max_path_seen = max(max_path_seen, graph_cache.check_float32_exactness(f"{log_prefix}_ep{ep}_train"))
         if eval_valid:
             mrr = float(trainer_pred.evaluate("valid", expectation=expectation))
+            if graph_cache is not None:
+                max_path_seen = max(max_path_seen, graph_cache.check_float32_exactness(f"{log_prefix}_ep{ep}_valid"))
             epoch_mrrs.append(round(mrr, 6))
             if mrr > best_mrr:
                 best_mrr = mrr
@@ -727,7 +744,7 @@ def extract_adaptive_beam_rules(
             active_scores = top_sc
             active_hidden = tuple(x[:, parent_idx, :].contiguous() for x in next_hidden)
 
-        ranked = sorted(finished.items(), key=lambda kv: -kv[1])[:beam_w]
+        ranked = sorted(finished.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[:beam_w]
         for body, lp_val in ranked:
             key = (h_r, body)
             all_rules.append(key)
@@ -777,6 +794,8 @@ def compute_repaired_e_step_weights(
             edges_to_remove = edges_to_remove.squeeze(0).to(device)
 
         query_r = int(all_r[0].item())
+        if not bool((all_r == query_r).all().item()):
+            raise ValueError("compute_repaired_e_step_weights expects homogeneous query relation per batch")
         B = all_r.size(0)
 
         if use_fast:

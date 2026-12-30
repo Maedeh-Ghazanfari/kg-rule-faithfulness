@@ -180,7 +180,7 @@ def discover_splits() -> Dict[str, str]:
         if not cname:
             continue
         is_preferred = int(
-            "benchmarks-all" in str(split_dir).lower() or "12splits" in str(split_dir).lower()
+            any(k in str(split_dir).lower() for k in ("benchmarks-all", "benchmarks_all", "12splits"))
         )
         prev = candidates.get(cname)
         if prev is None or is_preferred > prev[0]:

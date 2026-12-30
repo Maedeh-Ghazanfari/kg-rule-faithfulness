@@ -21,7 +21,7 @@ def load_relations_info(path: Path) -> Tuple[Dict[str, int], Dict[int, str], int
         if len(toks) >= 2 and toks[0].lstrip("-").isdigit():
             rid, rname = int(toks[0]), toks[1]
         else:
-            rid, rname = idx, toks[0]
+            rid, rname = len(raw_entries), toks[0]
         raw_entries.append((rid, rname))
 
     raw_entries.sort(key=lambda x: x[0])
@@ -343,7 +343,7 @@ def _select_rule_indices(
     """
     if positive_only:
         cand = [j for j, (_, w) in enumerate(rel_rules) if w > 0.0]
-    elif rank_by == "abs":
+    elif k_limit is not None and rank_by == "abs":
         cand = sorted(
             range(len(rel_rules)),
             key=lambda j: (-abs(rel_rules[j][1]), -rel_rules[j][1], len(rel_rules[j][0]), rel_rules[j][0]),
@@ -501,7 +501,7 @@ def compute_metrics_and_faithfulness(
         "prec": round(prec, 6),
         "rec": round(rec, 6),
         "auc_pr": round(auc_pr, 6),
-        "beta": None if np.isinf(beta) else round(float(beta), 8),
+        "beta": None if np.isinf(beta) else float(beta),
         "beta_is_inf": bool(np.isinf(beta)),
         "reached_pos": int(np.sum(reached & (y_true == 1))),
         "reached_neg": int(np.sum(reached & (y_true == 0))),
@@ -636,7 +636,11 @@ def evaluate_weighted_forward_rules(
     rel2id, _, num_fwd, num_dir = load_relations_info(raw_dir / "relations.dict")
 
     # C1 defense-in-depth: assert no trivial identity rules ever enter evaluation
-    id_rules = [(h_r, body) for h_r, body, _ in fwd_weighted if body == (h_r,)]
+    id_rules = [
+        (int(h_r), tuple(int(b) for b in body))
+        for h_r, body, _ in fwd_weighted
+        if tuple(int(b) for b in body) == (int(h_r),)
+    ]
     if id_rules:
         raise AssertionError(f"C1 VIOLATION: {len(id_rules)} identity rule(s) reached evaluation: {id_rules[:3]}")
 
@@ -688,18 +692,20 @@ def evaluate_weighted_forward_rules(
         t_sc, t_rch, n_sel, n_act = _score_subset(
             len(test_ex), grounded_test, rules_by_rel, mode, k_limit, positive_only, rank_by=rank_by
         )
-        return compute_metrics_and_faithfulness(y_test, t_sc, t_rch, beta, n_sel, n_act, ref_pred=ref_pred)
+        metrics, y_pred = compute_metrics_and_faithfulness(
+            y_test, t_sc, t_rch, beta, n_sel, n_act, ref_pred=ref_pred
+        )
+        return metrics, y_pred, beta
 
     # 1. Reference full signed Native_Linear (matches PyTorch Predictor.forward(entity_feature='none'))
-    ref_metrics, ref_pred = _eval_config("linear", None, False, "signed", None)
+    ref_metrics, ref_pred, _ = _eval_config("linear", None, False, "signed", None)
 
     # 2. Structural & logical-semantics diagnostics
-    pos_lin_metrics, _ = _eval_config("linear", None, True, "signed", ref_pred)
-    w_binsum_metrics, _ = _eval_config("weighted_binary_sum", None, True, "signed", ref_pred)
-    unw_cnt_metrics, _ = _eval_config("unweighted_pos_count", None, True, "signed", ref_pred)
-    bool_or_metrics, _ = _eval_config("boolean_or", None, True, "signed", ref_pred)
+    pos_lin_metrics, _, _ = _eval_config("linear", None, True, "signed", ref_pred)
+    w_binsum_metrics, _, _ = _eval_config("weighted_binary_sum", None, True, "signed", ref_pred)
+    unw_cnt_metrics, _, _ = _eval_config("unweighted_pos_count", None, True, "signed", ref_pred)
+    bool_or_metrics, _, beta_or = _eval_config("boolean_or", None, True, "signed", ref_pred)
 
-    beta_or = float("inf") if bool_or_metrics["beta_is_inf"] else float(bool_or_metrics["beta"])
     bool_or_metrics["rules_above_beta"] = sum(
         sum(1 for _, w in rel_rules if (w > 0.0 and w >= beta_or))
         for rel_rules in rules_by_rel.values()
@@ -719,9 +725,9 @@ def evaluate_weighted_forward_rules(
     sweep_boolean_or = {}
     for k in K_SWEEP_GRID:
         k_key = "All" if k is None else str(k)
-        sweep_linear_abs[k_key], _ = _eval_config("linear", k, False, "abs", ref_pred)
-        sweep_linear_pos[k_key], _ = _eval_config("linear", k, True, "signed", ref_pred)
-        sweep_boolean_or[k_key], _ = _eval_config("boolean_or", k, True, "signed", ref_pred)
+        sweep_linear_abs[k_key], _, _ = _eval_config("linear", k, False, "abs", ref_pred)
+        sweep_linear_pos[k_key], _, _ = _eval_config("linear", k, True, "signed", ref_pred)
+        sweep_boolean_or[k_key], _, _ = _eval_config("boolean_or", k, True, "signed", ref_pred)
 
     # 4. C3-fixed positive-only covering audit
     covering_audit = active_rule_covering_audit(grounded_test, rules_by_rel, y_test, beta_or)

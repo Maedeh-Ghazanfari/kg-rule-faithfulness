@@ -65,7 +65,7 @@ def save_weighted_forward_rules(path: Path, fwd_weighted) -> None:
     lines = []
     for h_r, body, w in sorted_rules:
         body_str = "\t".join(str(b) for b in body)
-        lines.append(f"{h_r}\t{body_str}\t{w:.8f}")
+        lines.append(f"{h_r}\t{body_str}\t{w:.10f}")
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp, path)
@@ -151,39 +151,50 @@ def _git(cmd, cwd, token):
     return res.stdout.strip()
 
 
+def _atomic_copy2(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
 def restore_existing_from_repo(pipeline_version: str) -> None:
-    """Restore ONLY version-matched v2 outputs from /kaggle/working/repo (M3 fix)."""
+    """Process-safe restore of ONLY version-matched v2 outputs from /kaggle/working/repo (M3 fix)."""
     repo_src = WORK_ROOT / "repo" / "rnnlogic_main"
     if not repo_src.exists():
         return
-    restored = 0
     res_root = repo_src / "results_v2"
     rul_root = repo_src / "rules_v2"
     if not res_root.exists():
         return
-    for jfp in res_root.rglob("*.json"):
+
+    with open(WORK_ROOT / ".sync.lock", "a", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
         try:
-            payload = json.loads(jfp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if payload.get("pipeline_version") != pipeline_version:
-            continue
-        rel = jfp.relative_to(res_root)
-        rfp = rul_root / rel.with_suffix(".txt")
-        if not rfp.exists():
-            continue
-        dst_j = RESULTS_DIR / rel
-        dst_r = RULES_DIR / rel.with_suffix(".txt")
-        if not dst_j.exists():
-            dst_j.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(jfp, dst_j)
-            restored += 1
-        if not dst_r.exists():
-            dst_r.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(rfp, dst_r)
-            restored += 1
-    if restored:
-        print(f"[RESTORE] Restored {restored} version-matched ({pipeline_version}) file(s) from repo.")
+            restored = 0
+            for jfp in res_root.rglob("*.json"):
+                try:
+                    payload = json.loads(jfp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if payload.get("pipeline_version") != pipeline_version:
+                    continue
+                rel = jfp.relative_to(res_root)
+                rfp = rul_root / rel.with_suffix(".txt")
+                if not rfp.exists():
+                    continue
+                dst_j = RESULTS_DIR / rel
+                dst_r = RULES_DIR / rel.with_suffix(".txt")
+                if not dst_r.exists():
+                    _atomic_copy2(rfp, dst_r)
+                    restored += 1
+                if not dst_j.exists():
+                    _atomic_copy2(jfp, dst_j)
+                    restored += 1
+            if restored:
+                print(f"[RESTORE] Restored {restored} version-matched ({pipeline_version}) file(s) from repo.")
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
 
 
 def sync_to_github(
@@ -209,7 +220,8 @@ def sync_to_github(
         _git(["config", "user.email", f"{user}@users.noreply.github.com"], cwd=GIT_SYNC_DIR, token=token)
 
         branches = _git(["branch", "-r"], cwd=GIT_SYNC_DIR, token=token)
-        branch_exists = f"origin/{branch}" in branches
+        remote_refs = {ln.strip().split()[0] for ln in branches.splitlines() if ln.strip()}
+        branch_exists = f"origin/{branch}" in remote_refs
         if branch_exists:
             _git(["checkout", "-B", branch, f"origin/{branch}"], cwd=GIT_SYNC_DIR, token=token)
         else:
@@ -415,11 +427,16 @@ def zip_outputs() -> None:
     zip_path = WORK_ROOT / "rnnlogic_outputs_v2.zip"
     tmp_zip = zip_path.with_name(f"{zip_path.name}.{os.getpid()}.tmp")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for folder in [RESULTS_DIR, RULES_DIR]:
-            if folder.exists():
-                for fp in sorted(folder.rglob("*")):
-                    if fp.is_file() and not fp.name.endswith(".tmp"):
-                        zf.write(fp, fp.relative_to(WORK_ROOT))
+        if RESULTS_DIR.exists():
+            for jfp in sorted(RESULTS_DIR.rglob("*.json")):
+                if not jfp.is_file() or jfp.name.endswith(".tmp"):
+                    continue
+                rel = jfp.relative_to(RESULTS_DIR)
+                rfp = RULES_DIR / rel.with_suffix(".txt")
+                if not rfp.is_file():
+                    continue
+                zf.write(jfp, jfp.relative_to(WORK_ROOT))
+                zf.write(rfp, rfp.relative_to(WORK_ROOT))
     os.replace(tmp_zip, zip_path)
     print(f"[ZIP] Saved portable archive -> {zip_path} ({zip_path.stat().st_size / 1024:.1f} KB)")
 
@@ -441,6 +458,8 @@ def main() -> None:
     parser.add_argument("--github-repo", default="kg-rule-faithfulness")
     parser.add_argument("--github-branch", default="kaggle-rnnlogic-v2")
     args = parser.parse_args()
+    if args.fixed_width is None and (args.b_min < 0 or args.b_max < args.b_min):
+        raise ValueError(f"Invalid adaptive beam bounds: b_min={args.b_min}, b_max={args.b_max}")
 
     pipeline_version = make_pipeline_version(args.mine_cap, args.laplace_alpha, args.b_min, args.b_max)
     restore_existing_from_repo(pipeline_version)
